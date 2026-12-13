@@ -9,7 +9,7 @@ One probe tells you, heals only what's yours to heal, and retries queued work wh
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Bash](https://img.shields.io/badge/bash-5%2B-blue.svg)](egress-health.sh)
-[![Tests](https://img.shields.io/badge/tests-19%2F19-brightgreen.svg)](test-egress-health.sh)
+[![Tests](https://img.shields.io/badge/tests-30%2F30-brightgreen.svg)](test-egress-health.sh)
 
 </div>
 
@@ -41,6 +41,7 @@ STATE=UPSTREAM_WEDGE TCP 198.19.0.1:3128 open but CONNECT failed (code=000)
 | `UPSTREAM_WEDGE` | TCP opens, CONNECT hangs/fails everywhere | **Wait**: queue retries, crons fast-skip |
 | `EGRESS_DOWN` | TCP to proxy unreachable | Wait |
 | `NO_LOCAL_PROXY` | Nothing on the local port; upstream judged alone | Treated as OK |
+| `SSH_DOWN` | HTTPS fine, optional SSH probe fails (per-target flapping) | HTTPS jobs run; SSH-labeled jobs wait |
 
 The diagnosis probes the upstream proxy *directly* (optionally via an explicit IPv4, which avoids DNS returning a dead IPv6 route first) and the local proxy separately. Only when direct works and local doesn't is the local proxy blamed.
 
@@ -91,6 +92,19 @@ Safety rules baked in:
 - **Heal refuses to run** in any state except `LOCAL_PROXY_STALE`. A wedge is never "fixed" by restarting things.
 - **One watcher only** — `--watch` takes a file lock, so two agents can't fight over the same proxy.
 
+## Per-target flapping: the SSH probe
+
+Egress can flap *per target*: HTTPS answers while SSH banner-exchange times out, so a plain HTTPS probe says OK and SSH jobs burn their attempts in a window where SSH cannot work. Set `EGRESS_SSH_PROBE_HOST` (and optionally `EGRESS_SSH_PROBE_PORT`, default 22) and every diagnosis also issues a real `CONNECT` through the upstream proxy and reads the SSH banner — trying both the hostname route and the explicit IPv4 route, since either can work while the other hangs. If HTTPS is fine but the banner never arrives, the state is `SSH_DOWN`: HTTPS-labeled jobs still run, SSH-labeled jobs are skipped *without burning an attempt* until the banner comes back.
+
+```bash
+EGRESS_SSH_PROBE_HOST=vps.example.com ./egress-health.sh --check
+# STATE=SSH_DOWN https ok but ssh probe vps.example.com:22 failed (per-target flapping)
+
+./egress-health.sh --queue-add vps-sync --label ssh --max 8 -- ./sync-to-vps.sh
+```
+
+`status.json` gains an `ssh` field (`ok` / `down` / `unknown` / `unconfigured`) and `status.env` an `EGRESS_SSH` line, so SSH-dependent crons can fast-skip on `EGRESS_SSH=down` too.
+
 ## The retry queue
 
 Jobs are plain files in `~/.egress-health/queue/`. When `--watch` sees a transition back to `OK` (or a successful heal), it runs them in order with a per-job timeout, removes successes, counts attempts, and drops a job after its max attempts with a log line — no silent infinite retries.
@@ -115,6 +129,8 @@ Everything environment-specific comes from env vars — nothing about your infra
 | `EGRESS_QUEUE_MAX_ATTEMPTS` | `5` | Default max attempts per queued job |
 | `EGRESS_JOB_TIMEOUT` | `600` | Per-job timeout (seconds) |
 | `EGRESS_HEALTH_STATE_DIR` | `~/.egress-health` | State, queue, and logs |
+| `EGRESS_SSH_PROBE_HOST` | *(unset)* | Optional SSH target for the per-target probe |
+| `EGRESS_SSH_PROBE_PORT` | `22` | SSH probe port |
 
 The upstream proxy itself (host, port, credentials) is read from your existing `https_proxy`/`http_proxy` environment — the same variables your jobs already use.
 
@@ -127,7 +143,12 @@ $ EGRESS_UPSTREAM_IPV4=198.19.0.1 ./egress-health.sh --check
 STATE=UPSTREAM_WEDGE TCP 198.19.0.1:3128 open but CONNECT failed (code=000)
 ```
 
-Mocked test suite (`test-egress-health.sh`, stubbed `curl`/`ss`, real TCP listener for the wedge case): **19 PASS, 0 FAIL** — covering OK, wedge, down, stale detection, heal recovery, heal refusal on wedge, queue success/failure/drop, status files, credential non-leakage, and kill-by-PID hygiene.
+Mocked test suite (`test-egress-health.sh`, stubbed `curl`/`ss`, fake CONNECT proxy for wedge + SSH-banner cases): **30 PASS, 0 FAIL** — covering OK, wedge, down, stale detection, heal recovery, heal refusal on wedge and on SSH_DOWN, queue success/failure/drop, SSH-labeled queue skipping without burning attempts, SSH recovery, status files, credential non-leakage, and kill-by-PID hygiene.
+
+### Changelog
+
+- **v1.1.0** — optional per-target SSH probe (`SSH_DOWN` state, dual-route CONNECT + banner read), queue labels (`--label ssh`), `EGRESS_SSH` in status files. Motivated by production flapping where HTTPS probes passed while SSH jobs burned all attempts (two jobs dropped 8/8).
+- **v1.0.0** — initial release: three-state diagnosis, local-proxy heal, retry queue, status files.
 
 ## FAQ
 
@@ -147,7 +168,7 @@ Nowhere. They are parsed from `https_proxy` in memory, used to build probe/resta
 
 ```text
 egress-health.sh        the tool (probe / heal / watch / queue / status)
-test-egress-health.sh   mocked test suite (19 tests, no network)
+test-egress-health.sh   mocked test suite (30 tests, no network)
 docs/assets/hero.svg    banner
 ```
 

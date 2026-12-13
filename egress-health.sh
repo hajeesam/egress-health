@@ -8,6 +8,9 @@
 #   UPSTREAM_WEDGE      TCP to proxy opens but CONNECT hangs/fails everywhere -> wait
 #   EGRESS_DOWN         cannot even open TCP to the proxy
 #   NO_LOCAL_PROXY      no local proxy configured/listening (upstream judged alone)
+#   SSH_DOWN            HTTPS fine, but the optional SSH probe fails (per-target
+#                       flapping: web works, SSH banner never arrives). SSH-labeled
+#                       queued jobs wait; HTTPS jobs still run.
 #
 # Credentials are read from the https_proxy/http_proxy environment at runtime
 # and are never written to disk or logs.
@@ -22,6 +25,8 @@ UPSTREAM_IPV4="${EGRESS_UPSTREAM_IPV4:-}"
 WATCH_INTERVAL="${EGRESS_WATCH_INTERVAL:-55}"
 MAX_ATTEMPTS_DEFAULT="${EGRESS_QUEUE_MAX_ATTEMPTS:-5}"
 JOB_TIMEOUT="${EGRESS_JOB_TIMEOUT:-600}"
+SSH_PROBE_HOST="${EGRESS_SSH_PROBE_HOST:-}"
+SSH_PROBE_PORT="${EGRESS_SSH_PROBE_PORT:-22}"
 
 STATUS_JSON="$STATE_DIR/status.json"
 STATUS_ENV="$STATE_DIR/status.env"
@@ -83,9 +88,65 @@ listener_pid() { # $1 port -> pid or empty (never pkill -f; kill by pid only)
   ss -tlnp 2>/dev/null | awk -v p=":$1" '$4 ~ p"$" {print $NF}' | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2
 }
 
-# diagnose -> sets STATE, DETAIL; returns 0 if OK else 1
-STATE="UNKNOWN"; DETAIL=""
+# --- SSH probe (optional, per-target) -------------------------------------------
+# Egress can flap per target: HTTPS answers while SSH banner-exchange times out.
+# The SSH probe issues a real CONNECT through the upstream proxy and reads the
+# SSH banner. Both upstream routes are tried (hostname and explicit IPv4 when
+# configured) because either route can work while the other hangs.
+SSH_STATE="unconfigured"
+ssh_probe_route() { # $1 = upstream proxy host to CONNECT through
+  local host="$1" target="$SSH_PROBE_HOST:$SSH_PROBE_PORT"
+  (
+    exec 3<>"/dev/tcp/$host/$PROXY_PORT" 2>/dev/null || exit 1
+    if [ -n "$PROXY_USER" ]; then
+      local auth
+      auth="$(printf '%s:%s' "$PROXY_USER" "$PROXY_PASS" | base64 | tr -d '\n')"
+      printf 'CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n' "$target" "$target" "$auth" >&3
+    else
+      printf 'CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n' "$target" "$target" >&3
+    fi
+    local status=""
+    IFS= read -r -t "$PROBE_TIMEOUT" status <&3 || exit 1
+    case "$status" in *" 200 "*) ;; *) exit 1 ;; esac
+    local line=""
+    while IFS= read -r -t "$PROBE_TIMEOUT" line <&3; do
+      line="${line%$'\r'}"
+      [ -z "$line" ] && break
+    done
+    local banner=""
+    IFS= read -r -t "$PROBE_TIMEOUT" banner <&3 || exit 1
+    case "$banner" in SSH-*) exit 0 ;; *) exit 1 ;; esac
+  )
+}
+ssh_probe() { # sets SSH_STATE ok/down; returns 0 if ok
+  SSH_STATE="down"
+  local routes="$PROXY_HOST"
+  if [ -n "$UPSTREAM_IPV4" ] && [ "$UPSTREAM_IPV4" != "$PROXY_HOST" ]; then
+    routes="$PROXY_HOST $UPSTREAM_IPV4"
+  fi
+  local r
+  for r in $routes; do
+    if ssh_probe_route "$r"; then SSH_STATE="ok"; return 0; fi
+  done
+  return 1
+}
+
+# diagnose -> sets STATE, DETAIL, HTTPS_OK, SSH_STATE; returns 0 if fully OK
+STATE="UNKNOWN"; DETAIL=""; HTTPS_OK=0
+ssh_gate() { # after HTTPS success: optional SSH probe decides full OK vs SSH_DOWN
+  if [ -z "$SSH_PROBE_HOST" ]; then SSH_STATE="unconfigured"; return 0; fi
+  if ssh_probe; then
+    DETAIL="$DETAIL; ssh probe $SSH_PROBE_HOST:$SSH_PROBE_PORT ok"
+    return 0
+  fi
+  STATE="SSH_DOWN"
+  DETAIL="https ok but ssh probe $SSH_PROBE_HOST:$SSH_PROBE_PORT failed (per-target flapping)"
+  return 1
+}
+
 diagnose() {
+  HTTPS_OK=0
+  if [ -n "$SSH_PROBE_HOST" ]; then SSH_STATE="unknown"; else SSH_STATE="unconfigured"; fi
   parse_proxy_env || { STATE="EGRESS_DOWN"; DETAIL="no proxy env (https_proxy unset)"; return 1; }
 
   local upstream_host="$PROXY_HOST"
@@ -103,11 +164,11 @@ diagnose() {
   if [ "$direct_code" = "200" ]; then
     if [ -z "$local_pid" ]; then
       STATE="NO_LOCAL_PROXY"; DETAIL="upstream ok (200), nothing listening on :$LOCAL_PROXY_PORT"
-      return 0
+      HTTPS_OK=1; ssh_gate; return $?
     fi
     if [ "$local_code" = "200" ]; then
       STATE="OK"; DETAIL="upstream 200, local proxy 200"
-      return 0
+      HTTPS_OK=1; ssh_gate; return $?
     fi
     STATE="LOCAL_PROXY_STALE"; DETAIL="upstream direct 200, local proxy :$LOCAL_PROXY_PORT code=${local_code:-none} pid=$local_pid"
     return 1
@@ -136,13 +197,14 @@ write_status() {
   fi
   case "$STATE" in OK|NO_LOCAL_PROXY) last_ok="$now" ;; esac
   cat >"$STATUS_JSON" <<EOF
-{"state":"$STATE","since":"$since","last_probe":"$now","last_ok":"$last_ok","detail":"$DETAIL","probe_url":"$PROBE_URL","local_proxy_port":$LOCAL_PROXY_PORT}
+{"state":"$STATE","since":"$since","last_probe":"$now","last_ok":"$last_ok","detail":"$DETAIL","probe_url":"$PROBE_URL","local_proxy_port":$LOCAL_PROXY_PORT,"ssh":"$SSH_STATE"}
 EOF
   cat >"$STATUS_ENV" <<EOF
 EGRESS_STATE=$STATE
 EGRESS_SINCE=$since
 EGRESS_LAST_OK=$last_ok
 EGRESS_LAST_PROBE=$now
+EGRESS_SSH=$SSH_STATE
 EOF
 }
 
@@ -173,8 +235,8 @@ heal_local_proxy() {
     bash -c "$LOCAL_PROXY_CMD" >>"$STATE_DIR/local-proxy.log" 2>&1 &
   sleep 2
   diagnose; write_status
-  if [ "$STATE" = "OK" ]; then
-    log "heal: local proxy recovered, state=OK"
+  if [ "$HTTPS_OK" = "1" ]; then
+    log "heal: local proxy recovered, state=$STATE"
     return 0
   fi
   log "heal: restart did not recover (state=$STATE detail=$DETAIL)"
@@ -182,33 +244,44 @@ heal_local_proxy() {
 }
 
 # --- retry queue ------------------------------------------------------------------
-queue_add() { # queue_add <name> <max_attempts> <cmd...>
-  local name="$1" max="$2"; shift 2
+queue_add() { # queue_add <name> <max_attempts> <label> <cmd...>
+  local name="$1" max="$2" label="${3:-https}"; shift 3
   local safe; safe="$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_')"
   local f="$QUEUE_DIR/$safe.job"
   {
     printf 'name=%s\n' "$safe"
     printf 'max_attempts=%s\n' "$max"
     printf 'attempts=0\n'
+    printf 'label=%s\n' "$label"
     printf 'added=%s\n' "$(now_iso)"
     printf 'cmd=%s\n' "$*"
   } >"$f"
-  log "queue: added job '$safe' (max_attempts=$max)"
-  echo "queued: $safe"
+  log "queue: added job '$safe' (max_attempts=$max label=$label)"
+  echo "queued: $safe (label=$label)"
 }
 
 queue_run() {
-  local ran=0 failed=0 dropped=0
+  # Uses HTTPS_OK / SSH_STATE from the last diagnose(). SSH-labeled jobs are
+  # skipped (without burning an attempt) while the SSH probe fails; when no
+  # SSH probe is configured they fall back to HTTPS-OK.
+  local ran=0 failed=0 dropped=0 skipped=0
   shopt -s nullglob
   local f
   for f in "$QUEUE_DIR"/*.job; do
-    local name="" max="$MAX_ATTEMPTS_DEFAULT" attempts=0 cmd=""
+    local name="" max="$MAX_ATTEMPTS_DEFAULT" attempts=0 cmd="" label="https"
     while IFS='=' read -r k v; do
       case "$k" in
-        name) name="$v" ;; max_attempts) max="$v" ;; attempts) attempts="$v" ;; cmd) cmd="$v" ;;
+        name) name="$v" ;; max_attempts) max="$v" ;; attempts) attempts="$v" ;; cmd) cmd="$v" ;; label) label="$v" ;;
       esac
     done <"$f"
     [ -n "$cmd" ] || { log "queue: dropping malformed job $f"; rm -f "$f"; continue; }
+    if [ "$HTTPS_OK" != "1" ]; then
+      skipped=$((skipped + 1)); continue
+    fi
+    if [ "$label" = "ssh" ] && [ -n "$SSH_PROBE_HOST" ] && [ "$SSH_STATE" != "ok" ]; then
+      log "queue: '$name' (ssh) skipped, ssh probe=$SSH_STATE (attempt not burned)"
+      skipped=$((skipped + 1)); continue
+    fi
     attempts=$((attempts + 1))
     log "queue: running '$name' attempt $attempts/$max"
     if timeout "$JOB_TIMEOUT" bash -c "$cmd" >>"$STATE_DIR/queue-$name.log" 2>&1; then
@@ -225,7 +298,7 @@ queue_run() {
       fi
     fi
   done
-  echo "queue-run: succeeded=$ran failed=$failed dropped=$dropped"
+  echo "queue-run: succeeded=$ran failed=$failed dropped=$dropped skipped=$skipped"
 }
 
 queue_list() {
@@ -233,7 +306,7 @@ queue_list() {
   local f count=0
   for f in "$QUEUE_DIR"/*.job; do
     count=$((count + 1))
-    grep -E '^(name|attempts|max_attempts|added)=' "$f" | tr '\n' ' '; echo
+    grep -E '^(name|attempts|max_attempts|added|label)=' "$f" | tr '\n' ' '; echo
   done
   [ "$count" -eq 0 ] && echo "queue empty"
 }
@@ -248,21 +321,16 @@ watch_loop() {
   log "watch: started (interval=${WATCH_INTERVAL}s probe=$PROBE_URL)"
   local prev=""
   while true; do
-    if diagnose; then
-      write_status
-      if [ "$prev" != "OK" ] && [ "$prev" != "NO_LOCAL_PROXY" ] && [ -n "$prev" ]; then
-        log "watch: egress recovered ($prev -> $STATE); running queue"
-        queue_run
+    diagnose || true
+    write_status
+    if [ "$STATE" = "LOCAL_PROXY_STALE" ]; then
+      heal_local_proxy || true
+    fi
+    if [ "$HTTPS_OK" = "1" ]; then
+      if [ "$prev" != "$STATE" ] && [ -n "$prev" ]; then
+        log "watch: state $prev -> $STATE (ssh=$SSH_STATE); running queue"
       fi
-    else
-      write_status
-      if [ "$STATE" = "LOCAL_PROXY_STALE" ]; then
-        heal_local_proxy || true
-        if [ "$STATE" = "OK" ]; then
-          log "watch: healed local proxy; running queue"
-          queue_run
-        fi
-      fi
+      queue_run >/dev/null
     fi
     prev="$STATE"
     sleep "$WATCH_INTERVAL"
@@ -278,8 +346,9 @@ Usage:
                                       Exit 0 = OK/NO_LOCAL_PROXY, 1 = stale/wedge/down.
   egress-health.sh --heal             Probe; if LOCAL_PROXY_STALE, restart local proxy.
   egress-health.sh --watch            Loop: probe, heal local proxy, run queue on recovery.
-  egress-health.sh --queue-add NAME [--max N] -- CMD...
-                                      Queue a job to run when egress is OK.
+  egress-health.sh --queue-add NAME [--max N] [--label https|ssh] -- CMD...
+                                      Queue a job. Label ssh jobs run only when the
+                                      SSH probe passes (skipped attempts are not burned).
   egress-health.sh --queue-run        Run queued jobs now (call only when egress OK).
   egress-health.sh --queue-list       List queued jobs.
   egress-health.sh --status           Print status.json (fast-skip source for other crons).
@@ -294,6 +363,8 @@ Environment:
   EGRESS_QUEUE_MAX_ATTEMPTS   Default max attempts per queued job (default 5)
   EGRESS_JOB_TIMEOUT          Per-job timeout seconds (default 600)
   EGRESS_HEALTH_STATE_DIR     State dir (default ~/.egress-health)
+  EGRESS_SSH_PROBE_HOST       Optional SSH target host for the per-target probe
+  EGRESS_SSH_PROBE_PORT       SSH probe port (default 22)
 
 Fast-skip from another cron:
   . ~/.egress-health/status.env
@@ -321,13 +392,20 @@ main() {
       shift
       local name="${1:-}"; [ -n "$name" ] || { echo "usage: --queue-add NAME [--max N] -- CMD..." >&2; exit 2; }
       shift
-      local max="$MAX_ATTEMPTS_DEFAULT"
-      if [ "${1:-}" = "--max" ]; then max="$2"; shift 2; fi
-      [ "${1:-}" = "--" ] && shift
+      local max="$MAX_ATTEMPTS_DEFAULT" label="https"
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --max) max="$2"; shift 2 ;;
+          --label) label="$2"; shift 2 ;;
+          --) shift; break ;;
+          *) break ;;
+        esac
+      done
+      case "$label" in https|ssh) ;; *) echo "label must be https or ssh" >&2; exit 2 ;; esac
       [ "$#" -gt 0 ] || { echo "no command given" >&2; exit 2; }
-      queue_add "$name" "$max" "$@"
+      queue_add "$name" "$max" "$label" "$@"
       ;;
-    --queue-run) queue_run ;;
+    --queue-run) diagnose || true; write_status; echo "STATE=$STATE ssh=$SSH_STATE"; queue_run ;;
     --queue-list) queue_list ;;
     --status) cat "$STATUS_JSON" 2>/dev/null || echo '{"state":"UNKNOWN","detail":"no status yet; run --check"}' ;;
     -h|--help|"") usage ;;
