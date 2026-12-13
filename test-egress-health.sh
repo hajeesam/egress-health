@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Mocked tests for egress-health.sh — no network, no real proxy touched.
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+TOOL="$HERE/egress-health.sh"
+FIXT="$(mktemp -d)"
+trap 'rm -rf "$FIXT"; kill ${LISTENER_PID:-} 2>/dev/null' EXIT
+PASS=0; FAIL=0
+ok()   { PASS=$((PASS+1)); echo "PASS $1"; }
+bad()  { FAIL=$((FAIL+1)); echo "FAIL $1"; }
+check(){ if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+
+mkdir -p "$FIXT/bin" "$FIXT/state"
+export EGRESS_HEALTH_STATE_DIR="$FIXT/state"
+export EGRESS_LOCAL_PROXY_PORT=8888
+export EGRESS_PROBE_TIMEOUT=2
+
+# --- stubs ---------------------------------------------------------------------
+# curl stub: scenario from $FIXT/scenario; local heal marker $FIXT/healed
+cat >"$FIXT/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+proxy=""
+while [ $# -gt 0 ]; do case "$1" in -x) proxy="$2"; shift 2;; *) shift;; esac; done
+scen="$(cat "$MOCK_DIR/scenario" 2>/dev/null || echo ok)"
+is_local=0; case "$proxy" in *127.0.0.1:8888*) is_local=1;; esac
+code=000
+case "$scen" in
+  ok) code=200 ;;
+  stale) if [ "$is_local" = 1 ]; then [ -f "$MOCK_DIR/healed" ] && code=200 || code=000; else code=200; fi ;;
+  wedge) code=000 ;;
+  down) code=000 ;;
+esac
+printf '%s' "$code"
+EOF
+# ss stub: pretend a listener on :8888 with pid 999999 (kill will no-op)
+cat >"$FIXT/bin/ss" <<'EOF'
+#!/usr/bin/env bash
+echo 'LISTEN 0 511 127.0.0.1:8888 0.0.0.0:* users:(("node",pid=999999,fd=18))'
+EOF
+chmod +x "$FIXT/bin/curl" "$FIXT/bin/ss"
+export MOCK_DIR="$FIXT"
+export PATH="$FIXT/bin:/usr/bin:/bin"
+
+# real TCP listener so tcp_open succeeds for wedge tests
+python3 -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("127.0.0.1",18099)); s.listen(1); time.sleep(120)' &
+LISTENER_PID=$!
+sleep 1
+export https_proxy="http://mockuser:mockpass@127.0.0.1:18099"
+export http_proxy="$https_proxy"
+
+run_tool() { bash "$TOOL" "$@" 2>&1; }
+
+# 1. OK state
+echo ok >"$FIXT/scenario"
+out="$(run_tool --check)"; rc=$?
+check "T1 check OK exit 0" "[ $rc -eq 0 ]"
+check "T2 check OK state" "printf '%s' \"\$out\" | grep -q 'STATE=OK'"
+check "T3 status.env OK" "grep -q 'EGRESS_STATE=OK' '$FIXT/state/status.env'"
+check "T4 status.json has last_ok" "grep -q '\"last_ok\":\"20' '$FIXT/state/status.json'"
+
+# 2. Wedge: TCP open, CONNECT 000 everywhere
+echo wedge >"$FIXT/scenario"
+out="$(run_tool --check)"; rc=$?
+check "T5 wedge exit 1" "[ $rc -eq 1 ]"
+check "T6 wedge state" "printf '%s' \"\$out\" | grep -q 'STATE=UPSTREAM_WEDGE'"
+check "T7 status.env wedge (fast-skip)" "grep -q 'EGRESS_STATE=UPSTREAM_WEDGE' '$FIXT/state/status.env'"
+
+# 3. Heal must refuse on wedge (no local restart attempted)
+out="$(EGRESS_LOCAL_PROXY_CMD="touch $FIXT/should-not-run" run_tool --heal)"; rc=$?
+check "T8 heal refuses wedge" "[ $rc -eq 1 ] && [ ! -f '$FIXT/should-not-run' ]"
+
+# 4. Stale local proxy -> heal restarts and recovers
+echo stale >"$FIXT/scenario"; rm -f "$FIXT/healed"
+out="$(run_tool --check)"; rc=$?
+check "T9 stale detected" "printf '%s' \"\$out\" | grep -q 'STATE=LOCAL_PROXY_STALE'"
+out="$(EGRESS_LOCAL_PROXY_CMD="touch $FIXT/healed" run_tool --heal)"; rc=$?
+check "T10 heal recovers stale" "[ $rc -eq 0 ] && printf '%s' \"\$out\" | grep -q 'STATE=OK healed'"
+check "T11 heal logged kill-by-pid" "grep -q 'killing stale local proxy pid=999999' '$FIXT/state/egress-health.log'"
+
+# 5. Down: nothing listening at proxy port
+export https_proxy="http://mockuser:mockpass@127.0.0.1:18098"
+echo down >"$FIXT/scenario"
+out="$(run_tool --check)"; rc=$?
+check "T12 down state" "printf '%s' \"\$out\" | grep -q 'STATE=EGRESS_DOWN'"
+export https_proxy="http://mockuser:mockpass@127.0.0.1:18099"
+
+# 6. Queue: success removed, failure kept then dropped at max
+run_tool --queue-add goodjob --max 2 -- "true" >/dev/null
+run_tool --queue-add badjob --max 2 -- "false" >/dev/null
+out="$(run_tool --queue-list)"
+check "T13 queue lists 2 jobs" "printf '%s' \"\$out\" | grep -c 'name=' | grep -q '^2$'"
+out="$(run_tool --queue-run)"
+check "T14 queue-run 1 ok 1 fail" "printf '%s' \"\$out\" | grep -q 'succeeded=1 failed=1 dropped=0'"
+out="$(run_tool --queue-run)"
+check "T15 queue-run drops at max" "printf '%s' \"\$out\" | grep -q 'dropped=1'"
+out="$(run_tool --queue-list)"
+check "T16 queue empty after drop" "printf '%s' \"\$out\" | grep -q 'queue empty'"
+
+# 7. Credentials never in logs/status
+check "T17 no credential leak in state dir" "! grep -rq 'mockpass' '$FIXT/state'"
+
+# 8. Static hygiene: no pkill -f, kill by pid present
+check "T18 no pkill command in tool" "! grep -Eq '^[[:space:]]*pkill' '$TOOL'"
+check "T19 kill by pid present" "grep -q 'kill \"\$pid\"' '$TOOL'"
+
+echo "RESULT: $PASS PASS, $FAIL FAIL"
+[ "$FAIL" -eq 0 ]

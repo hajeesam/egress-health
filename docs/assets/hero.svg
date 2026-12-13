@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="340" viewBox="0 0 1200 340">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b1220"/><stop offset="1" stop-color="#123524"/></linearGradient></defs>
+  <rect width="1200" height="340" rx="28" fill="url(#g)"/>
+  <text x="70" y="120" font-family="monospace" font-size="54" font-weight="bold" fill="#eaffea">egress-health</text>
+  <text x="70" y="175" font-family="monospace" font-size="24" fill="#9fd7a8">Is it your proxy, or the platform? Know in one probe.</text>
+  <text x="70" y="235" font-family="monospace" font-size="20" fill="#7fae7f">OK · LOCAL_PROXY_STALE (heal) · UPSTREAM_WEDGE (wait + retry queue)</text>
+  <text x="70" y="285" font-family="monospace" font-size="20" fill="#7fae7f">status.env fast-skip for crons · credentials never logged</text>
+</svg>
