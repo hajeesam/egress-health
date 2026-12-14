@@ -210,13 +210,17 @@ EOF
 
 # --- self-heal: local proxy only ------------------------------------------------
 heal_local_proxy() {
-  if [ "$STATE" != "LOCAL_PROXY_STALE" ]; then
-    log "heal skipped: state=$STATE (only LOCAL_PROXY_STALE is healable locally)"
+  # Healable states: LOCAL_PROXY_STALE (restart) and NO_LOCAL_PROXY (start).
+  # NO_LOCAL_PROXY happens after every VM replacement: the platform kills
+  # the local proxy process, nothing listens, upstream is fine. Starting
+  # it is the same heal minus the kill step.
+  if [ "$STATE" != "LOCAL_PROXY_STALE" ] && [ "$STATE" != "NO_LOCAL_PROXY" ]; then
+    log "heal skipped: state=$STATE (only LOCAL_PROXY_STALE/NO_LOCAL_PROXY are healable locally)"
     return 1
   fi
   if [ -z "$LOCAL_PROXY_CMD" ]; then
     log "heal skipped: EGRESS_LOCAL_PROXY_CMD unset"
-    echo "LOCAL_PROXY_STALE but EGRESS_LOCAL_PROXY_CMD is unset; cannot restart local proxy" >&2
+    echo "$STATE but EGRESS_LOCAL_PROXY_CMD is unset; cannot start local proxy" >&2
     return 1
   fi
   local pid; pid="$(listener_pid "$LOCAL_PROXY_PORT")"
@@ -230,7 +234,11 @@ heal_local_proxy() {
   parse_proxy_env || return 1
   local up_host="$PROXY_HOST"; [ -n "$UPSTREAM_IPV4" ] && up_host="$UPSTREAM_IPV4"
   local fresh; fresh="$(proxy_url_for "$up_host")"
-  log "heal: restarting local proxy (upstream host=$up_host port=$PROXY_PORT)"
+  if [ "$STATE" = "NO_LOCAL_PROXY" ]; then
+    log "heal: starting local proxy (none was listening; upstream host=$up_host port=$PROXY_PORT)"
+  else
+    log "heal: restarting local proxy (upstream host=$up_host port=$PROXY_PORT)"
+  fi
   setsid nohup env https_proxy="$fresh" http_proxy="$fresh" HTTPS_PROXY="$fresh" HTTP_PROXY="$fresh" \
     bash -c "$LOCAL_PROXY_CMD" >>"$STATE_DIR/local-proxy.log" 2>&1 &
   sleep 2
@@ -323,7 +331,7 @@ watch_loop() {
   while true; do
     diagnose || true
     write_status
-    if [ "$STATE" = "LOCAL_PROXY_STALE" ]; then
+    if [ "$STATE" = "LOCAL_PROXY_STALE" ] || { [ "$STATE" = "NO_LOCAL_PROXY" ] && [ -n "$LOCAL_PROXY_CMD" ]; }; then
       heal_local_proxy || true
     fi
     if [ "$HTTPS_OK" = "1" ]; then
@@ -344,7 +352,7 @@ egress-health — diagnose egress, heal a stale local proxy, retry queued jobs o
 Usage:
   egress-health.sh --check            Probe once, write status file, print state.
                                       Exit 0 = OK/NO_LOCAL_PROXY, 1 = stale/wedge/down.
-  egress-health.sh --heal             Probe; if LOCAL_PROXY_STALE, restart local proxy.
+  egress-health.sh --heal             Probe; if LOCAL_PROXY_STALE restart local proxy; if NO_LOCAL_PROXY (and EGRESS_LOCAL_PROXY_CMD set) start it.
   egress-health.sh --watch            Loop: probe, heal local proxy, run queue on recovery.
   egress-health.sh --queue-add NAME [--max N] [--label https|ssh] -- CMD...
                                       Queue a job. Label ssh jobs run only when the
@@ -381,7 +389,7 @@ main() {
       ;;
     --heal)
       diagnose || true; write_status
-      if [ "$STATE" = "OK" ] || [ "$STATE" = "NO_LOCAL_PROXY" ]; then
+      if [ "$STATE" = "OK" ] || { [ "$STATE" = "NO_LOCAL_PROXY" ] && [ -z "$LOCAL_PROXY_CMD" ]; }; then
         echo "STATE=$STATE nothing to heal"; exit 0
       fi
       if heal_local_proxy; then echo "STATE=$STATE healed"; exit 0;

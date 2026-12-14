@@ -35,6 +35,8 @@ EOF
 # ss stub: pretend a listener on :8888 with pid 999999 (kill will no-op)
 cat >"$FIXT/bin/ss" <<'EOF'
 #!/usr/bin/env bash
+# no_listener marker: nothing listening until the heal marker appears
+if [ -f "$MOCK_DIR/no_listener" ] && [ ! -f "$MOCK_DIR/healed" ]; then exit 0; fi
 echo 'LISTEN 0 511 127.0.0.1:8888 0.0.0.0:* users:(("node",pid=999999,fd=18))'
 EOF
 chmod +x "$FIXT/bin/curl" "$FIXT/bin/ss"
@@ -160,6 +162,17 @@ out="$(EGRESS_LOCAL_PROXY_CMD="touch $FIXT/should-not-run2" run_tool --heal)"; r
 check "T29 heal refuses SSH_DOWN" "[ \$rc -eq 1 ] && [ ! -f '$FIXT/should-not-run2' ]"
 check "T30 no credential leak after ssh probe" "! grep -rq 'mockpass' '$FIXT/state'"
 unset EGRESS_SSH_PROBE_HOST
+
+# 10. NO_LOCAL_PROXY (post-VM-replacement): heal starts the proxy
+echo ok >"$FIXT/scenario"; rm -f "$FIXT/healed"; touch "$FIXT/no_listener"
+out="$(run_tool --check)"; rc=$?
+check "T31 NO_LOCAL_PROXY detected" "[ $rc -eq 0 ] && printf '%s' \"\$out\" | grep -q 'STATE=NO_LOCAL_PROXY'"
+out="$(run_tool --heal)"; rc=$?
+check "T32 heal without cmd does not start" "[ $rc -eq 0 ] && [ ! -f '$FIXT/healed' ]"
+out="$(EGRESS_LOCAL_PROXY_CMD="touch $FIXT/healed" run_tool --heal)"; rc=$?
+check "T33 heal starts missing proxy" "[ $rc -eq 0 ] && [ -f '$FIXT/healed' ] && printf '%s' \"\$out\" | grep -q 'STATE=OK healed'"
+check "T34 heal logged start (not restart)" "grep -q 'starting local proxy (none was listening' '$FIXT/state/egress-health.log'"
+rm -f "$FIXT/no_listener"
 
 echo "RESULT: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

@@ -9,7 +9,7 @@ One probe tells you, heals only what's yours to heal, and retries queued work wh
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Bash](https://img.shields.io/badge/bash-5%2B-blue.svg)](egress-health.sh)
-[![Tests](https://img.shields.io/badge/tests-30%2F30-brightgreen.svg)](test-egress-health.sh)
+[![Tests](https://img.shields.io/badge/tests-34%2F34-brightgreen.svg)](test-egress-health.sh)
 
 </div>
 
@@ -168,7 +168,7 @@ Nowhere. They are parsed from `https_proxy` in memory, used to build probe/resta
 
 ```text
 egress-health.sh        the tool (probe / heal / watch / queue / status)
-test-egress-health.sh   mocked test suite (30 tests, no network)
+test-egress-health.sh   mocked test suite (34 tests, no network)
 docs/assets/hero.svg    banner
 ```
 
