@@ -174,5 +174,20 @@ check "T33 heal starts missing proxy" "[ $rc -eq 0 ] && [ -f '$FIXT/healed' ] &&
 check "T34 heal logged start (not restart)" "grep -q 'starting local proxy (none was listening' '$FIXT/state/egress-health.log'"
 rm -f "$FIXT/no_listener"
 
+# 11. wedge telemetry + long-wedge alert (v1.3.0)
+echo wedge >"$FIXT/scenario"
+rm -f "$FIXT/state/wedge-state" "$FIXT/state/wedges.log" "$FIXT/alerted"
+out="$(EGRESS_LONG_WEDGE_ALERT_S=0 EGRESS_ALERT_CMD="touch $FIXT/alerted" run_tool --check)"; rc=$?
+check "T35 wedge episode started + alert fired at threshold 0" "[ $rc -eq 1 ] && [ -f '$FIXT/alerted' ] && grep -q 'EGRESS_WEDGE_EPISODES_TODAY=1' '$FIXT/state/status.env'"
+out="$(EGRESS_LONG_WEDGE_ALERT_S=0 EGRESS_ALERT_CMD="touch $FIXT/alerted2" run_tool --check)"; rc=$?
+check "T36 alert fires once per episode" "[ ! -f '$FIXT/alerted2' ]"
+echo ok >"$FIXT/scenario"
+out="$(run_tool --check)"; rc=$?
+check "T37 episode end logged + totals kept" "[ $rc -eq 0 ] && grep -q 'UPSTREAM_WEDGE->OK' '$FIXT/state/wedges.log' && grep -q 'EGRESS_WEDGE_SECONDS=0' '$FIXT/state/status.env'"
+echo wedge >"$FIXT/scenario"
+out="$(run_tool --check)"; rc=$?
+check "T38 second episode counted" "grep -q 'EGRESS_WEDGE_EPISODES_TODAY=2' '$FIXT/state/status.env'"
+echo ok >"$FIXT/scenario"; run_tool --check >/dev/null
+
 echo "RESULT: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

@@ -147,6 +147,15 @@ Mocked test suite (`test-egress-health.sh`, stubbed `curl`/`ss`, fake CONNECT pr
 
 ### Changelog
 
+**v1.3.0 — wedge telemetry + long-wedge alert.** Each upstream-wedge
+episode is timed and logged (`wedges.log`); `status.env` gains
+`EGRESS_WEDGE_SECONDS`, `EGRESS_WEDGE_TOTAL_TODAY_S`, and
+`EGRESS_WEDGE_EPISODES_TODAY`. When an episode crosses
+`EGRESS_LONG_WEDGE_ALERT_S` (default 900 s), `EGRESS_ALERT_CMD` fires
+once with the pattern data in its environment. Usual wedges last under
+a minute; hour-long ones are platform-side, and the alert turns silent
+waiting into one explicit, data-carrying escalation. 38/38 tests pass.
+
 - **v1.1.0** — optional per-target SSH probe (`SSH_DOWN` state, dual-route CONNECT + banner read), queue labels (`--label ssh`), `EGRESS_SSH` in status files. Motivated by production flapping where HTTPS probes passed while SSH jobs burned all attempts (two jobs dropped 8/8).
 - **v1.0.0** — initial release: three-state diagnosis, local-proxy heal, retry queue, status files.
 

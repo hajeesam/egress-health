@@ -27,9 +27,13 @@ MAX_ATTEMPTS_DEFAULT="${EGRESS_QUEUE_MAX_ATTEMPTS:-5}"
 JOB_TIMEOUT="${EGRESS_JOB_TIMEOUT:-600}"
 SSH_PROBE_HOST="${EGRESS_SSH_PROBE_HOST:-}"
 SSH_PROBE_PORT="${EGRESS_SSH_PROBE_PORT:-22}"
+LONG_WEDGE_ALERT_S="${EGRESS_LONG_WEDGE_ALERT_S:-900}"
+ALERT_CMD="${EGRESS_ALERT_CMD:-}"
 
 STATUS_JSON="$STATE_DIR/status.json"
 STATUS_ENV="$STATE_DIR/status.env"
+WEDGE_LOG="$STATE_DIR/wedges.log"
+WEDGE_STATE_FILE="$STATE_DIR/wedge-state"
 QUEUE_DIR="$STATE_DIR/queue"
 LOG_FILE="$STATE_DIR/egress-health.log"
 WATCH_LOCK="$STATE_DIR/watch.lock"
@@ -183,6 +187,58 @@ diagnose() {
   return 1
 }
 
+is_wedge_state() { case "$1" in UPSTREAM_WEDGE|EGRESS_DOWN) return 0 ;; *) return 1 ;; esac; }
+
+# Wedge episode tracking (v1.3.0): record each upstream-wedge episode with
+# its duration, keep daily totals, and fire EGRESS_ALERT_CMD once per
+# episode when it crosses EGRESS_LONG_WEDGE_ALERT_S (default 900s). Usual
+# wedges last under a minute; hour-long ones are platform-side and worth
+# one explicit alert with pattern data instead of silent waiting.
+track_wedge() { # $1 prev_state; sets WEDGE_SECONDS, WEDGE_TOTAL_TODAY, WEDGE_EPISODES_TODAY
+  local prev_state="$1" now_epoch; now_epoch="$(date +%s)"
+  local today; today="$(date -u +%Y-%m-%d)"
+  local w_start="" w_alerted="" w_day="" w_total=0 w_eps=0
+  if [ -f "$WEDGE_STATE_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$WEDGE_STATE_FILE" 2>/dev/null || true
+    w_start="${WEDGE_START:-}"; w_alerted="${WEDGE_ALERTED:-}"; w_day="${WEDGE_DAY:-}"
+    w_total="${WEDGE_TOTAL:-0}"; w_eps="${WEDGE_EPISODES:-0}"
+  fi
+  if [ "$w_day" != "$today" ]; then w_total=0; w_eps=0; w_day="$today"; fi
+  WEDGE_SECONDS=0
+  if is_wedge_state "$STATE"; then
+    if ! is_wedge_state "$prev_state" || [ -z "$w_start" ]; then
+      w_start="$now_epoch"; w_alerted=""; w_eps=$((w_eps + 1))
+      log "wedge: episode started (state=$STATE)"
+    fi
+    WEDGE_SECONDS=$((now_epoch - w_start))
+    if [ "$WEDGE_SECONDS" -ge "$LONG_WEDGE_ALERT_S" ] && [ -z "$w_alerted" ]; then
+      w_alerted=1
+      log "wedge: LONG episode ${WEDGE_SECONDS}s (threshold ${LONG_WEDGE_ALERT_S}s); episodes_today=$w_eps total_today_s=$((w_total + WEDGE_SECONDS))"
+      if [ -n "$ALERT_CMD" ]; then
+        EGRESS_WEDGE_SECONDS="$WEDGE_SECONDS" EGRESS_WEDGE_EPISODES_TODAY="$w_eps"         EGRESS_WEDGE_TOTAL_TODAY_S="$((w_total + WEDGE_SECONDS))" EGRESS_STATE="$STATE"           timeout 60 bash -c "$ALERT_CMD" >>"$LOG_FILE" 2>&1 || log "wedge: alert cmd failed"
+      fi
+    fi
+  else
+    if is_wedge_state "$prev_state" && [ -n "$w_start" ]; then
+      local dur=$((now_epoch - w_start))
+      w_total=$((w_total + dur))
+      printf '%s %s %ss %s->%s\n' "$(date -u -d "@$w_start" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "$w_start")" "$(now_iso)" "$dur" "$prev_state" "$STATE" >>"$WEDGE_LOG"
+      log "wedge: episode ended after ${dur}s (total_today_s=$w_total episodes_today=$w_eps)"
+    fi
+    w_start=""; w_alerted=""
+  fi
+  WEDGE_TOTAL_TODAY=$((w_total + WEDGE_SECONDS))
+  WEDGE_EPISODES_TODAY="$w_eps"
+  {
+    printf 'WEDGE_START=%s\n' "$w_start"
+    printf 'WEDGE_ALERTED=%s\n' "$w_alerted"
+    printf 'WEDGE_DAY=%s\n' "$w_day"
+    printf 'WEDGE_TOTAL=%s\n' "$w_total"
+    printf 'WEDGE_EPISODES=%s\n' "$w_eps"
+  } >"$WEDGE_STATE_FILE"
+}
+
 write_status() {
   local prev_state="" since=""
   if [ -f "$STATUS_JSON" ]; then
@@ -191,13 +247,14 @@ write_status() {
   fi
   local now; now="$(now_iso)"
   if [ "$STATE" != "$prev_state" ] || [ -z "$since" ]; then since="$now"; fi
+  track_wedge "$prev_state"
   local last_ok=""
   if [ -f "$STATUS_JSON" ]; then
     last_ok="$(grep -o '"last_ok":"[^"]*"' "$STATUS_JSON" | head -1 | cut -d'"' -f4)"
   fi
   case "$STATE" in OK|NO_LOCAL_PROXY) last_ok="$now" ;; esac
   cat >"$STATUS_JSON" <<EOF
-{"state":"$STATE","since":"$since","last_probe":"$now","last_ok":"$last_ok","detail":"$DETAIL","probe_url":"$PROBE_URL","local_proxy_port":$LOCAL_PROXY_PORT,"ssh":"$SSH_STATE"}
+{"state":"$STATE","since":"$since","last_probe":"$now","last_ok":"$last_ok","detail":"$DETAIL","probe_url":"$PROBE_URL","local_proxy_port":$LOCAL_PROXY_PORT,"ssh":"$SSH_STATE","wedge_seconds":$WEDGE_SECONDS,"wedge_total_today_s":$WEDGE_TOTAL_TODAY,"wedge_episodes_today":$WEDGE_EPISODES_TODAY}
 EOF
   cat >"$STATUS_ENV" <<EOF
 EGRESS_STATE=$STATE
@@ -205,6 +262,9 @@ EGRESS_SINCE=$since
 EGRESS_LAST_OK=$last_ok
 EGRESS_LAST_PROBE=$now
 EGRESS_SSH=$SSH_STATE
+EGRESS_WEDGE_SECONDS=$WEDGE_SECONDS
+EGRESS_WEDGE_TOTAL_TODAY_S=$WEDGE_TOTAL_TODAY
+EGRESS_WEDGE_EPISODES_TODAY=$WEDGE_EPISODES_TODAY
 EOF
 }
 
@@ -373,6 +433,15 @@ Environment:
   EGRESS_HEALTH_STATE_DIR     State dir (default ~/.egress-health)
   EGRESS_SSH_PROBE_HOST       Optional SSH target host for the per-target probe
   EGRESS_SSH_PROBE_PORT       SSH probe port (default 22)
+  EGRESS_LONG_WEDGE_ALERT_S   Fire EGRESS_ALERT_CMD once per wedge episode at
+                              this many seconds (default 900)
+  EGRESS_ALERT_CMD            Command run on a long wedge (env carries
+                              EGRESS_WEDGE_SECONDS / _EPISODES_TODAY /
+                              _TOTAL_TODAY_S / EGRESS_STATE)
+
+Wedge telemetry (status.env): EGRESS_WEDGE_SECONDS (current episode age),
+EGRESS_WEDGE_TOTAL_TODAY_S, EGRESS_WEDGE_EPISODES_TODAY; finished episodes
+are appended to wedges.log in the state dir.
 
 Fast-skip from another cron:
   . ~/.egress-health/status.env
